@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
+	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
@@ -130,8 +131,8 @@ var _ = Describe("BufferEmptiness", func() {
 		ExpectSingletonReconciled(bufferCtx, controller)
 
 		Expect(queue.GetCommands()).To(BeEmpty())
-		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", node1.Name))).To(BeTrue())
-		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", node2.Name))).To(BeTrue())
+		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes or a cheaper node", node1.Name))).To(BeTrue())
+		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes or a cheaper node", node2.Name))).To(BeTrue())
 		// Emptiness skips the nodes without an event of its own, so this is the only explanation
 		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods", node1.Name))).To(BeFalse())
 		// The baseline, then one simulation per node
@@ -157,7 +158,7 @@ var _ = Describe("BufferEmptiness", func() {
 		ExpectSingletonReconciled(bufferCtx, controller)
 
 		Expect(queue.GetCommands()).To(BeEmpty())
-		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", node.Name))).To(BeTrue())
+		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes or a cheaper node", node.Name))).To(BeTrue())
 	})
 	It("should not let pending pods or other buffers that need a new node block the deletion", func() {
 		// Both need a new xlarge node, since neither fits on an existing node
@@ -169,7 +170,7 @@ var _ = Describe("BufferEmptiness", func() {
 		ExpectSingletonReconciled(bufferCtx, controller)
 
 		expectDeleted(smallNode)
-		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes", smallNode.Name))).To(BeFalse())
+		Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes or a cheaper node", smallNode.Name))).To(BeFalse())
 	})
 	It("should keep the node when its buffer only fits on an uninitialized node", func() {
 		ExpectApplied(bufferCtx, env.Client, append(capacityBuffer("buffer", "1800m", 2), nodePool, largeNodeClaim, largeNode, smallNodeClaim, smallNode)...)
@@ -216,6 +217,9 @@ var _ = Describe("BufferEmptiness", func() {
 		Expect(queue.GetCommands()[0].Method).To(BeAssignableToTypeOf(&disruption.Emptiness{}))
 	})
 	It("should only consider nodes that host buffer pods", func() {
+		// Small nodes cost more here, so the large node can't be replaced with one
+		small = onDemandInstanceType("small", "4", 0.5)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
 		applySplitBuffer()
 		// The small node no longer hosts buffer pods. Removing it would be free, but that is Emptiness's job.
 		cluster.UpdateBufferPodCounts(map[string]int{largeNode.Spec.ProviderID: 2})
@@ -247,6 +251,9 @@ var _ = Describe("BufferEmptiness", func() {
 		Expect(bufferEmptinessEvaluations()).To(Equal(evaluations))
 	})
 	It("should check a node that hosts buffer pods as soon as it becomes consolidatable", func() {
+		// Small nodes cost more here, so the large node can't be replaced with one
+		small = onDemandInstanceType("small", "4", 0.5)
+		cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
 		smallNodeClaim.StatusConditions().SetFalse(v1.ConditionTypeConsolidatable, "WaitingOnConsolidateAfter", "")
 		applySplitBuffer()
 		controller = bufferEmptinessOnly()
@@ -336,6 +343,156 @@ var _ = Describe("BufferEmptiness", func() {
 		ExpectSingletonReconciled(bufferCtx, controller)
 
 		Expect(queue.GetCommands()).To(BeEmpty())
+	})
+	Context("Replacing", func() {
+		// applyShrunkBuffer puts a buffer of two 1800m pods, which a small node holds, on the only node, a large one
+		applyShrunkBuffer := func(objects ...client.Object) {
+			GinkgoHelper()
+			applyBufferNodes(bufferCtx, append(capacityBuffer("buffer", "1800m", 2), append(objects, nodePool, largeNodeClaim, largeNode)...), nil, []*corev1.Node{largeNode}, []*v1.NodeClaim{largeNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{largeNode.Spec.ProviderID: 2})
+		}
+		expectReplaced := func(node *corev1.Node, instanceTypes ...string) {
+			GinkgoHelper()
+			cmds := queue.GetCommands()
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
+			Expect(cmds[0].Method.Reason()).To(Equal(v1.DisruptionReasonEmpty))
+			Expect(cmds[0].SourceNodeNames()).To(ConsistOf(node.Name))
+			Expect(lo.Map(cmds[0].Replacements[0].InstanceTypeOptions, func(it *cloudprovider.InstanceType, _ int) string { return it.Name })).To(ConsistOf(instanceTypes))
+		}
+
+		It("should replace a node whose buffer fits on a cheaper node", func() {
+			applyShrunkBuffer()
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			expectReplaced(largeNode, small.Name)
+		})
+		It("should replace buffer nodes in WhenEmpty NodePools", func() {
+			nodePool.Spec.Disruption.ConsolidationPolicy = v1.ConsolidationPolicyWhenEmpty
+			applyShrunkBuffer()
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			expectReplaced(largeNode, small.Name)
+		})
+		It("should decide with the same simulation it uses to try a deletion", func() {
+			applyShrunkBuffer()
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, bufferEmptinessOnly())
+
+			expectReplaced(largeNode, small.Name)
+			// The baseline and the node
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(2))
+		})
+		It("should not replace a node with one that isn't cheaper", func() {
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large}
+			applyShrunkBuffer()
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(recorder.DetectedEvent(fmt.Sprintf("Node %q has buffer pods that don't fit on other nodes or a cheaper node", largeNode.Name))).To(BeTrue())
+			// Unconsolidatable events dedupe per node, so single-node consolidation's own reason would hide this one
+			Expect(recorder.DetectedEvent("Can't replace with a cheaper node")).To(BeFalse())
+		})
+		It("should not let pending pods or other buffers that need a new node block the replacement", func() {
+			// Each needs a new xlarge node of its own, with no room left for the buffer
+			cloudProvider.InstanceTypes = append(cloudProvider.InstanceTypes, onDemandInstanceType("xlarge", "16", 0.6))
+			applyShrunkBuffer(append(capacityBuffer("other", "15", 1), test.UnschedulablePod(test.PodOptions{
+				ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("15")}},
+			}))...)
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			expectReplaced(largeNode, small.Name)
+		})
+		// applySplitBufferLargeFirst is applySplitBuffer, with a DaemonSet pod that gives the small node a higher
+		// disruption cost, so the large node, which could be replaced, is checked before the small one
+		applySplitBufferLargeFirst := func() {
+			GinkgoHelper()
+			ds := test.DaemonSet()
+			ExpectApplied(bufferCtx, env.Client, ds)
+			dsPod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: ds.Name, UID: ds.UID, Controller: new(true), BlockOwnerDeletion: new(true),
+			}}}})
+			applySplitBuffer(dsPod)
+			ExpectManualBinding(bufferCtx, env.Client, dsPod, smallNode)
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(bufferCtx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{smallNode}, []*v1.NodeClaim{smallNodeClaim})
+		}
+		It("should delete a node rather than replace another", func() {
+			// Replacing the large node with a small one would leave two small nodes, which cost more than the large one
+			applySplitBufferLargeFirst()
+			simulations := schedulingSimulations()
+
+			ExpectSingletonReconciled(bufferCtx, bufferEmptinessOnly())
+
+			expectDeleted(smallNode)
+			// The baseline, the large node, which could be replaced, and then the small node
+			Expect(schedulingSimulations() - simulations).To(BeEquivalentTo(3))
+			// The replacement isn't used, so it isn't announced
+			Expect(recorder.Calls(events.ConsolidationCandidate)).To(BeZero())
+		})
+		It("should not replace a node with one that only holds another buffer", func() {
+			// The large node's buffer can only run there. The other buffer can't use the large node, so it needs a new
+			// small one either way.
+			largeNodeClaim.Labels["pinned"], largeNode.Labels["pinned"] = "true", "true"
+			pinned := capacityBuffer("pinned", "1800m", 1)
+			pinned[0].(*corev1.PodTemplate).Template.Spec.NodeSelector = map[string]string{"pinned": "true"}
+			other := capacityBuffer("other", "1800m", 1)
+			other[0].(*corev1.PodTemplate).Template.Spec.NodeSelector = map[string]string{corev1.LabelInstanceTypeStable: small.Name}
+			applyBufferNodes(bufferCtx, append(append(pinned, other...), nodePool, largeNodeClaim, largeNode), nil, []*corev1.Node{largeNode}, []*v1.NodeClaim{largeNodeClaim})
+			cluster.UpdateBufferPodCounts(map[string]int{largeNode.Spec.ProviderID: 1})
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+		})
+		It("should not fall back to a replacement in the pass that rejected a deletion", func() {
+			applySplitBufferLargeFirst()
+			// During validation a pod lands on the small node, so its deletion is rejected
+			validations := 0
+			duringValidation = func() {
+				validations++
+				applyBufferNodes(bufferCtx, nil, map[*corev1.Pod]*corev1.Node{doNotDisruptPod("1"): smallNode}, []*corev1.Node{smallNode}, []*v1.NodeClaim{smallNodeClaim})
+			}
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(validations).To(Equal(1))
+		})
+		It("should check a rejected replacement again on the next pass", func() {
+			applyShrunkBuffer()
+			// During validation the small instance type goes away, which doesn't change cluster state
+			rejected := false
+			duringValidation = func() {
+				if !rejected {
+					rejected = true
+					cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large}
+				}
+			}
+			ExpectSingletonReconciled(bufferCtx, controller)
+			Expect(queue.GetCommands()).To(BeEmpty())
+
+			cloudProvider.InstanceTypes = []*cloudprovider.InstanceType{large, small}
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			expectReplaced(largeNode, small.Name)
+		})
+		It("should drop the replacement when the buffer fits on another node by validation", func() {
+			applyShrunkBuffer()
+			// During validation, a node with room for the buffer comes up
+			nodeClaim, node := consolidatableNodeClaimAndNode(nodePool, large)
+			duringValidation = func() {
+				applyBufferNodes(bufferCtx, []client.Object{nodeClaim, node}, map[*corev1.Pod]*corev1.Node{doNotDisruptPod("1"): node}, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+			}
+
+			ExpectSingletonReconciled(bufferCtx, controller)
+
+			Expect(queue.GetCommands()).To(BeEmpty())
+		})
 	})
 	It("should stop after the timeout without marking the cluster consolidated", func() {
 		disruption.BufferEmptinessTimeoutDuration = -time.Second

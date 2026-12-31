@@ -49,7 +49,7 @@ var (
 	}
 	BufferEmptyConsolidationType = opmetrics.Value{
 		Name: "buffer-empty",
-		Help: "Consolidation that removes empty nodes hosting CapacityBuffer virtual pods that fit on other nodes.",
+		Help: "Consolidation that removes empty nodes hosting CapacityBuffer virtual pods, or replaces them with cheaper nodes.",
 	}
 )
 

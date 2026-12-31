@@ -116,8 +116,8 @@ func NewMethods(ctx context.Context, clk clock.Clock, cluster *state.Cluster, ku
 		// Terminate any NodeClaims that have drifted from provisioning specifications, allowing the pods to reschedule.
 		NewDrift(kubeClient, cluster, provisioner, cp, recorder, clk, queue.backoff),
 	}...)
-	// Delete empty nodes that host CapacityBuffer virtual pods when the buffer fits on other nodes. Only the
-	// provisioner places virtual pods, and only while the feature gate is enabled.
+	// Delete empty nodes that host CapacityBuffer virtual pods when the buffer fits on other nodes, or replace them with
+	// cheaper nodes that hold it. Only the provisioner places virtual pods, and only while the feature gate is enabled.
 	if options.FromContext(ctx).FeatureGates.CapacityBuffer {
 		methods = append(methods, NewBufferEmptiness(c))
 	}

@@ -420,17 +420,51 @@ var _ = Describe("CapacityBuffer", func() {
 			Expect(refill.Labels).To(HaveKeyWithValue(v1.NodePoolLabelKey, refillPool.Name))
 			Expect(refill.Name < original.Name).To(BeTrue())
 			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
-			bufferEmptyDeletions := func() float64 {
-				return lo.SumBy(env.ExpectPodMetrics(), func(m common.PrometheusMetric) float64 {
-					return lo.Ternary(m.Name == "karpenter_voluntary_disruption_decisions_total" && m.Labels[disruption.ConsolidationTypeLabel] == disruption.BufferEmptyConsolidationType.Name, m.Value, 0)
-				})
-			}
-			deletions := bufferEmptyDeletions()
+			deletions := bufferEmptyDecisions(disruption.DeleteDecision)
 
 			env.ExpectDeleted(dep)
 			nodes := env.EventuallyExpectNodeCount("==", 1)
 			Expect(nodes[0].Name).To(Equal(original.Name))
-			Expect(bufferEmptyDeletions()).To(BeNumerically(">", deletions))
+			Expect(bufferEmptyDecisions(disruption.DeleteDecision)).To(BeNumerically(">", deletions))
+			env.ConsistentlyExpectNodeCount("==", 1, 30*time.Second)
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+		})
+
+		It("should replace a buffer node with a cheaper one once the buffer shrinks", func() {
+			if !env.IsDefaultNodeClassKWOK() {
+				Skip("relies on KWOK's instance types")
+			}
+			env.RequireInClusterController("scraping karpenter metrics")
+			// A 4 CPU node holds all three 1 CPU buffer pods. Once the buffer shrinks to one pod, a 2 CPU node holds it.
+			test.ReplaceRequirements(nodePool, v1.NodeSelectorRequirementWithMinValues{
+				Key:      corev1.LabelInstanceTypeStable,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"c-2x-amd64-linux", "c-4x-amd64-linux"},
+			})
+			env.ExpectUpdated(nodePool)
+			buffer := test.CapacityBuffer(autoscalingv1beta1.CapacityBuffer{
+				Spec: autoscalingv1beta1.CapacityBufferSpec{
+					PodTemplateRef: &autoscalingv1beta1.LocalObjectRef{Name: "buffer-template"},
+					Replicas:       new(int32(3)),
+				},
+			})
+			env.ExpectCreated(bufferTemplate, buffer)
+			original := env.EventuallyExpectInitializedNodeCount("==", 1)[0]
+			Expect(original.Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "c-4x-amd64-linux"))
+			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
+			replacements := bufferEmptyDecisions(disruption.ReplaceDecision)
+
+			buffer.Spec.Replicas = new(int32(1))
+			env.ExpectUpdated(buffer)
+
+			Eventually(func(g Gomega) {
+				nodes := &corev1.NodeList{}
+				g.Expect(env.Client.List(env, nodes, client.HasLabels{test.DiscoveryLabel})).To(Succeed())
+				g.Expect(nodes.Items).To(HaveLen(1))
+				g.Expect(nodes.Items[0].Name).ToNot(Equal(original.Name))
+				g.Expect(nodes.Items[0].Labels).To(HaveKeyWithValue(corev1.LabelInstanceTypeStable, "c-2x-amd64-linux"))
+			}).WithTimeout(5 * time.Minute).Should(Succeed())
+			Expect(bufferEmptyDecisions(disruption.ReplaceDecision)).To(BeNumerically(">", replacements))
 			env.ConsistentlyExpectNodeCount("==", 1, 30*time.Second)
 			EventuallyExpectCapacityBufferProvisioned(env, env.Client, buffer)
 		})
@@ -941,3 +975,12 @@ var _ = Describe("CapacityBuffer", func() {
 	})
 
 })
+
+// bufferEmptyDecisions returns how many disruption commands with the decision BufferEmptiness has made
+func bufferEmptyDecisions(decision disruption.Decision) float64 {
+	GinkgoHelper()
+	return lo.SumBy(env.ExpectPodMetrics(), func(m common.PrometheusMetric) float64 {
+		return lo.Ternary(m.Name == "karpenter_voluntary_disruption_decisions_total" && m.Labels[disruption.ConsolidationTypeLabel] == disruption.BufferEmptyConsolidationType.Name &&
+			m.Labels[disruption.DecisionDim.Name] == string(decision), m.Value, 0)
+	})
+}

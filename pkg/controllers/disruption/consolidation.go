@@ -145,7 +145,6 @@ func (c *consolidation) sortCandidates(_ context.Context, candidates []*Candidat
 
 // computeConsolidation computes a consolidation action to take
 func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...*Candidate) (Command, error) {
-	var err error
 	// Run scheduling simulation to compute consolidation option
 	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, c.clock, c.recorder, []pscheduling.Options{pscheduling.IsConsolidationSimulation}, SimulationOptions{}, candidates...)
 	if err != nil {
@@ -155,7 +154,12 @@ func (c *consolidation) computeConsolidation(ctx context.Context, candidates ...
 		}
 		return Command{}, err
 	}
+	return c.consolidationFromResults(ctx, results, candidates...)
+}
 
+// consolidationFromResults computes a consolidation action from a scheduling simulation without the candidates
+func (c *consolidation) consolidationFromResults(ctx context.Context, results pscheduling.Results, candidates ...*Candidate) (Command, error) {
+	var err error
 	// if not all of the pods were scheduled, we can't do anything
 	if !results.AllNonPendingPodsScheduled() {
 		// This method is used by multi-node consolidation as well, so we'll only report in the single node case

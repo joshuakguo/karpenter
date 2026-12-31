@@ -32,14 +32,14 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
-var _ = Describe("bufferKeyOf", func() {
+var _ = Describe("BufferKeyOf", func() {
 	It("should return empty string for nil pod", func() {
-		Expect(bufferKeyOf(nil)).To(Equal(""))
+		Expect(BufferKeyOf(nil)).To(Equal(""))
 	})
 
 	It("should return empty string for non-virtual pod", func() {
 		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: "default"}}
-		Expect(bufferKeyOf(pod)).To(Equal(""))
+		Expect(BufferKeyOf(pod)).To(Equal(""))
 	})
 
 	It("should return empty string when namespace annotation is missing", func() {
@@ -51,7 +51,7 @@ var _ = Describe("bufferKeyOf", func() {
 				autoscalingv1beta1.BufferNameAnnotation: "my-buffer",
 			},
 		}}
-		Expect(bufferKeyOf(pod)).To(Equal(""))
+		Expect(BufferKeyOf(pod)).To(Equal(""))
 	})
 
 	It("should return empty string when name annotation is missing", func() {
@@ -63,7 +63,7 @@ var _ = Describe("bufferKeyOf", func() {
 				autoscalingv1beta1.BufferNamespaceAnnotation: "default",
 			},
 		}}
-		Expect(bufferKeyOf(pod)).To(Equal(""))
+		Expect(BufferKeyOf(pod)).To(Equal(""))
 	})
 
 	It("should return namespace/name for complete virtual pod", func() {
@@ -76,7 +76,7 @@ var _ = Describe("bufferKeyOf", func() {
 				autoscalingv1beta1.BufferNamespaceAnnotation: "default",
 			},
 		}}
-		Expect(bufferKeyOf(pod)).To(Equal("default/my-buffer"))
+		Expect(BufferKeyOf(pod)).To(Equal("default/my-buffer"))
 	})
 })
 

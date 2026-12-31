@@ -65,9 +65,9 @@ func IsVirtualPod(pod *corev1.Pod) bool {
 	return pod.Annotations[autoscalingv1beta1.FakePodAnnotationKey] == autoscalingv1beta1.FakePodAnnotationValue
 }
 
-// bufferKeyOf returns "namespace/name" for the buffer a virtual pod belongs to,
+// BufferKeyOf returns "namespace/name" for the buffer a virtual pod belongs to,
 // or "" if it isn't a virtual pod.
-func bufferKeyOf(pod *corev1.Pod) string {
+func BufferKeyOf(pod *corev1.Pod) string {
 	if !IsVirtualPod(pod) {
 		return ""
 	}
@@ -232,7 +232,7 @@ func classifyBufferPods(results scheduler.Results, buffers map[string]*autoscali
 		countVirtualPods(nc.Pods, buffers, out, func(s *bufferProvisioningStatus) { s.requiresNewClaim++ })
 	}
 	for pod := range results.PodErrors {
-		key := bufferKeyOf(pod)
+		key := BufferKeyOf(pod)
 		if key == "" {
 			continue
 		}
@@ -243,7 +243,7 @@ func classifyBufferPods(results scheduler.Results, buffers map[string]*autoscali
 
 func countVirtualPods(pods []*corev1.Pod, buffers map[string]*autoscalingv1beta1.CapacityBuffer, out map[string]*bufferProvisioningStatus, inc func(*bufferProvisioningStatus)) {
 	for _, pod := range pods {
-		key := bufferKeyOf(pod)
+		key := BufferKeyOf(pod)
 		if key == "" {
 			continue
 		}
